@@ -697,4 +697,921 @@
             <div style="overflow-x: auto;">
                 <table>
                     <thead><tr><th style="width:70px;">№</th><th>Гаражный №</th><th>Примечание</th><th style="text-align:right;">Действия</th></tr></thead>
-                    <tbody id="
+                    <tbody id="garagesBaseTableBody"></tbody>
+                </table>
+            </div>
+        </div>
+
+        <div id="adminHistoryTab" class="card hidden">
+            <h2>Журнал всех рейсов</h2>
+            <div class="filter-grid">
+                <input type="text" id="adminFilterTabel" placeholder="Табель или ФИО" oninput="renderAdminTable()">
+                <input type="text" inputmode="numeric" id="adminFilterGarage" placeholder="Гаражный №" oninput="enforceDigitsOnly(this); renderAdminTable();">
+                <input type="date" id="adminFilterDate" onchange="renderAdminTable()">
+                <select id="adminFilterShift" onchange="renderAdminTable()">
+                    <option value="all">Все смены</option>
+                    <option value="День">День</option>
+                    <option value="Ночь">Ночь</option>
+                </select>
+            </div>
+            <div class="stats-bar">
+                <span>Записей: <strong id="adminFilteredCount">0</strong></span>
+                <span>Сумма рейсов: <strong id="adminFilteredTripsSum">0</strong></span>
+            </div>
+            <div style="overflow-x: auto;">
+                <table>
+                    <thead><tr><th>Дата / Смена</th><th>Гараж / Водитель</th><th>Рейсы</th><th style="text-align:right;">Действия</th></tr></thead>
+                    <tbody id="adminTripsTableBody"></tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+</div>
+
+<!-- Модалка входа диспетчера -->
+<div id="authModal" class="modal-overlay hidden">
+    <div class="modal">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
+            <h2 id="authModalTitle" style="margin:0;">Вход диспетчера</h2>
+            <button class="secondary" onclick="closeAuthModal()" style="padding:4px 10px;">✕</button>
+        </div>
+        <p id="authModalDesc" style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 15px;"></p>
+        <form onsubmit="handleAuth(event)">
+            <div class="form-group">
+                <label>Логин</label>
+                <input type="text" id="authLogin" required>
+            </div>
+            <div class="form-group">
+                <label>Пароль</label>
+                <input type="password" id="authPassword" required>
+            </div>
+            <button type="submit" id="authSubmitBtn">Войти</button>
+        </form>
+    </div>
+</div>
+
+<!-- Модалка редактирования -->
+<div id="editTripModal" class="modal-overlay hidden">
+    <div class="modal">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
+            <h2 style="margin:0;">Изменение записи</h2>
+            <button class="secondary" onclick="closeEditModal()" style="padding:4px 10px;">✕</button>
+        </div>
+        <form onsubmit="saveEditedTrip(event)">
+            <input type="hidden" id="editTripId">
+            <div class="form-group"><label>Табель *</label><input type="text" inputmode="numeric" id="editTripTabel" required oninput="enforceDigitsOnly(this)"></div>
+            <div class="form-group"><label>Гаражный № *</label><input type="text" inputmode="numeric" id="editTripGarage" required oninput="enforceDigitsOnly(this)"></div>
+            <div class="form-group"><label>Дата *</label><input type="date" id="editTripDate" required></div>
+            <div class="form-group"><label>Смена *</label><select id="editTripShift"><option value="День">День</option><option value="Ночь">Ночь</option></select></div>
+            <div class="form-group"><label>Рейсов *</label><input type="number" id="editTripTrips" min="1" max="100" required></div>
+            <button type="submit">Сохранить</button>
+        </form>
+    </div>
+</div>
+
+<!-- Модалка истории -->
+<div id="historyModal" class="modal-overlay hidden">
+    <div class="modal">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px;">
+            <h2 style="margin:0;">История изменений</h2>
+            <button class="secondary" onclick="closeHistoryModal()" style="padding:4px 10px;">✕</button>
+        </div>
+        <div id="historyModalContent"></div>
+    </div>
+</div>
+
+<script>
+    const FIREBASE_CONFIG = {
+        apiKey: "AIzaSyDeRip-U4mR9A8u1SS9TJWngKaJUp0nk28",
+        authDomain: "turbayreys.firebaseapp.com",
+        databaseURL: "https://turbayreys-default-rtdb.asia-southeast1.firebasedatabase.app",
+        projectId: "turbayreys",
+        storageBucket: "turbayreys.firebasestorage.app",
+        messagingSenderId: "539970354149",
+        appId: "1:539970354149:web:bf08aff59b62c586048d0c",
+        measurementId: "G-RRFVVN3KVY"
+    };
+
+    const SESSION_KEY = 'dump_admin_session';
+
+    function safeJsonParse(key, fallback) {
+        try {
+            const raw = localStorage.getItem(key);
+            return raw ? JSON.parse(raw) : fallback;
+        } catch (e) { return fallback; }
+    }
+
+    let driversMap = safeJsonParse('dump_drivers_map', {});
+    let garagesMap = safeJsonParse('dump_garages_map', {});
+    let garagesOrder = safeJsonParse('dump_garages_order', []);
+    let tripsLog = safeJsonParse('dump_trips_log', []);
+    let adminAccount = safeJsonParse('dump_admin_acc_v2', null);
+    let queueDrafts = {};
+
+    let isAdminLoggedIn = false;
+    let currentOperator = null;
+    let currentSearch = { tabel: '', garage: '' };
+    let logoClickCount = 0;
+    let logoClickTimer = null;
+
+    async function sha256Hex(text) {
+        const enc = new TextEncoder().encode(text);
+        const buf = await crypto.subtle.digest('SHA-256', enc);
+        return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    function hasCloudDb() {
+        return Boolean(FIREBASE_CONFIG.databaseURL && FIREBASE_CONFIG.databaseURL.startsWith('http'));
+    }
+
+    function updateSyncBadge(text) {
+        const el = document.getElementById('syncStatusPill');
+        if (el) el.textContent = text;
+    }
+
+    async function pushToCloud() {
+        if (!hasCloudDb()) return;
+        try {
+            const url = `${FIREBASE_CONFIG.databaseURL.replace(/\/$/, '')}/dump_state.json`;
+            const res = await fetch(url, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    driversMap,
+                    garagesMap,
+                    garagesOrder,
+                    tripsLog,
+                    updatedAt: Date.now()
+                })
+            });
+            if (!res.ok) {
+                updateSyncBadge('Облако: нет доступа');
+                return;
+            }
+            updateSyncBadge('Облако: синхронизировано');
+        } catch (e) {
+            updateSyncBadge('Облако: ошибка связи');
+        }
+    }
+
+    async function pullFromCloud() {
+        if (!hasCloudDb()) {
+            updateSyncBadge('Локальный режим');
+            return;
+        }
+        try {
+            const url = `${FIREBASE_CONFIG.databaseURL.replace(/\/$/, '')}/dump_state.json`;
+            const res = await fetch(url);
+            if (!res.ok) {
+                updateSyncBadge('Облако: проверьте правила');
+                return;
+            }
+            const data = await res.json();
+            if (data && typeof data === 'object') {
+                if (data.driversMap) driversMap = data.driversMap;
+                if (data.garagesMap) garagesMap = data.garagesMap;
+                if (Array.isArray(data.garagesOrder)) garagesOrder = data.garagesOrder;
+                if (Array.isArray(data.tripsLog)) tripsLog = data.tripsLog;
+                saveLocalOnly();
+                updateSyncBadge('Облако: актуально');
+                if (document.getElementById('driverResultsSection') && !document.getElementById('driverResultsSection').classList.contains('hidden')) {
+                    renderDriverTable();
+                }
+            } else {
+                updateSyncBadge('Облако: подключено');
+            }
+        } catch (e) {
+            updateSyncBadge('Облако: офлайн');
+        }
+    }
+
+    function saveLocalOnly() {
+        normalizeGaragesOrder();
+        try { localStorage.setItem('dump_drivers_map', JSON.stringify(driversMap)); } catch (e) {}
+        try { localStorage.setItem('dump_garages_map', JSON.stringify(garagesMap)); } catch (e) {}
+        try { localStorage.setItem('dump_garages_order', JSON.stringify(garagesOrder)); } catch (e) {}
+        try { localStorage.setItem('dump_trips_log', JSON.stringify(tripsLog)); } catch (e) {}
+    }
+
+    function saveData() {
+        saveLocalOnly();
+        pushToCloud();
+    }
+
+    function normalizeCode(val) {
+        const digits = String(val || '').replace(/\D+/g, '');
+        if (!digits) return '';
+        return digits.replace(/^0+/, '') || '0';
+    }
+
+    function enforceDigitsOnly(inputEl) {
+        if (!inputEl) return;
+        const cleaned = inputEl.value.replace(/\D+/g, '');
+        if (inputEl.value !== cleaned) inputEl.value = cleaned;
+    }
+
+    function escapeHtml(str) {
+        if (!str) return '';
+        return String(str)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+    }
+
+    function formatDateRu(dateStr) {
+        if (!dateStr) return '';
+        const [y, m, d] = dateStr.split('-');
+        return `${d}.${m}.${y}`;
+    }
+
+    function getNowFormatted() {
+        const d = new Date();
+        const pad = n => String(n).padStart(2, '0');
+        return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} в ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+
+    function normalizeGaragesOrder() {
+        const cleaned = [];
+        const seen = new Set();
+        garagesOrder.forEach(g => {
+            const key = String(g);
+            if (Object.prototype.hasOwnProperty.call(garagesMap, key) && !seen.has(key)) {
+                cleaned.push(key);
+                seen.add(key);
+            }
+        });
+        Object.keys(garagesMap)
+            .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+            .forEach(g => {
+                if (!seen.has(g)) { cleaned.push(g); seen.add(g); }
+            });
+        garagesOrder = cleaned;
+    }
+
+    function setInitialDates() {
+        const now = new Date();
+        const todayStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+        document.getElementById('adminDate').value = todayStr;
+        document.getElementById('queueDate').value = todayStr;
+    }
+
+    function syncSharedDate(id) {
+        const v = document.getElementById(id).value;
+        if (!v) return;
+        document.getElementById('adminDate').value = v;
+        document.getElementById('queueDate').value = v;
+    }
+
+    function syncSharedShift(id) {
+        const v = document.getElementById(id).value;
+        if (!v) return;
+        document.getElementById('adminShift').value = v;
+        document.getElementById('queueShift').value = v;
+    }
+
+    function handleLogoSecretClick() {
+        logoClickCount += 1;
+        clearTimeout(logoClickTimer);
+        logoClickTimer = setTimeout(() => { logoClickCount = 0; }, 2000);
+        if (logoClickCount >= 5) {
+            logoClickCount = 0;
+            clearTimeout(logoClickTimer);
+            if (isAdminLoggedIn && currentOperator) enterAdminMode(currentOperator);
+            else openAuthModal();
+        }
+    }
+
+    function goToHomePage() {
+        closeAuthModal();
+        closeEditModal();
+        closeHistoryModal();
+        document.getElementById('adminView').classList.add('hidden');
+        document.getElementById('driverView').classList.remove('hidden');
+        document.getElementById('homeHeaderBtn').classList.add('hidden');
+
+        if (isAdminLoggedIn && currentOperator) {
+            const b = document.getElementById('activeOperatorBadge');
+            b.textContent = `👤 ${currentOperator}`;
+            b.classList.remove('hidden');
+            document.getElementById('logoutHeaderBtn').classList.remove('hidden');
+        } else {
+            document.getElementById('activeOperatorBadge').classList.add('hidden');
+            document.getElementById('logoutHeaderBtn').classList.add('hidden');
+        }
+    }
+
+    function logoutAdmin() {
+        isAdminLoggedIn = false;
+        currentOperator = null;
+        try { sessionStorage.removeItem(SESSION_KEY); } catch (e) {}
+        goToHomePage();
+    }
+
+    function openAuthModal() {
+        if (isAdminLoggedIn && currentOperator) {
+            enterAdminMode(currentOperator);
+            return;
+        }
+        document.getElementById('authLogin').value = '';
+        document.getElementById('authPassword').value = '';
+        if (!adminAccount) {
+            document.getElementById('authModalTitle').textContent = 'Создание учётной записи';
+            document.getElementById('authModalDesc').textContent = 'Создайте ваш аккаунт диспетчера. После создания регистрация других аккаунтов заблокирована.';
+            document.getElementById('authSubmitBtn').textContent = 'Создать и войти';
+        } else {
+            document.getElementById('authModalTitle').textContent = 'Вход диспетчера';
+            document.getElementById('authModalDesc').textContent = 'Введите логин и пароль.';
+            document.getElementById('authSubmitBtn').textContent = 'Войти';
+        }
+        document.getElementById('authModal').classList.remove('hidden');
+        setTimeout(() => document.getElementById('authLogin').focus(), 50);
+    }
+
+    function closeAuthModal() {
+        document.getElementById('authModal').classList.add('hidden');
+    }
+
+    async function handleAuth(e) {
+        e.preventDefault();
+        const login = document.getElementById('authLogin').value.trim();
+        const pass = document.getElementById('authPassword').value;
+        if (!login || !pass) return;
+        const hash = await sha256Hex(pass);
+
+        if (!adminAccount) {
+            adminAccount = { login, passHash: hash };
+            try { localStorage.setItem('dump_admin_acc_v2', JSON.stringify(adminAccount)); } catch (err) {}
+            enterAdminMode(login);
+        } else if (login === adminAccount.login && hash === adminAccount.passHash) {
+            enterAdminMode(login);
+        } else {
+            alert('Неверный логин или пароль.');
+        }
+    }
+
+    function enterAdminMode(login) {
+        if (!adminAccount || login !== adminAccount.login) return;
+        isAdminLoggedIn = true;
+        currentOperator = login;
+        try { sessionStorage.setItem(SESSION_KEY, JSON.stringify({ login })); } catch (e) {}
+        closeAuthModal();
+
+        const b = document.getElementById('activeOperatorBadge');
+        b.textContent = `👤 ${currentOperator}`;
+        b.classList.remove('hidden');
+        document.getElementById('driverView').classList.add('hidden');
+        document.getElementById('adminView').classList.remove('hidden');
+        document.getElementById('homeHeaderBtn').classList.remove('hidden');
+        document.getElementById('logoutHeaderBtn').classList.remove('hidden');
+
+        switchAdminTab('add');
+        switchEntryMode('queue');
+    }
+
+    function requireAdminAuth() {
+        if (!isAdminLoggedIn || !currentOperator) {
+            goToHomePage();
+            return false;
+        }
+        return true;
+    }
+
+    function switchEntryMode(mode) {
+        if (!requireAdminAuth()) return;
+        const isQueue = mode !== 'single';
+        document.getElementById('entryQueueMode').classList.toggle('hidden', !isQueue);
+        document.getElementById('entrySingleMode').classList.toggle('hidden', isQueue);
+        document.getElementById('modeQueueBtn').classList.toggle('active', isQueue);
+        document.getElementById('modeSingleBtn').classList.toggle('active', !isQueue);
+        if (isQueue) renderQueueEntryTable();
+    }
+
+    function switchAdminTab(tab) {
+        if (!requireAdminAuth()) return;
+        ['add', 'drivers', 'garages', 'history'].forEach(t => {
+            document.getElementById(`admin${t[0].toUpperCase() + t.slice(1)}Tab`).classList.add('hidden');
+            document.getElementById(`tab${t[0].toUpperCase() + t.slice(1)}Btn`).classList.remove('active');
+        });
+        document.getElementById(`admin${tab[0].toUpperCase() + tab.slice(1)}Tab`).classList.remove('hidden');
+        document.getElementById(`tab${tab[0].toUpperCase() + tab.slice(1)}Btn`).classList.add('active');
+
+        if (tab === 'add') renderQueueEntryTable();
+        if (tab === 'drivers') renderDriversBaseTable();
+        if (tab === 'garages') renderGaragesBaseTable();
+        if (tab === 'history') renderAdminTable();
+    }
+
+    function registerDriverInBase(e) {
+        e.preventDefault();
+        if (!requireAdminAuth()) return;
+        const el = document.getElementById('baseDriverTabel');
+        enforceDigitsOnly(el);
+        const tabel = el.value.trim();
+        const name = document.getElementById('baseDriverName').value.trim();
+        if (!tabel || !name) return;
+        driversMap[tabel] = name;
+        saveData();
+        el.value = '';
+        document.getElementById('baseDriverName').value = '';
+        renderDriversBaseTable();
+        renderQueueEntryTable();
+    }
+
+    function deleteDriverFromBase(tabel) {
+        if (!requireAdminAuth()) return;
+        if (!confirm(`Удалить водителя №${tabel}?`)) return;
+        delete driversMap[tabel];
+        saveData();
+        renderDriversBaseTable();
+        renderQueueEntryTable();
+    }
+
+    function renderDriversBaseTable() {
+        const tbody = document.getElementById('driversBaseTableBody');
+        tbody.innerHTML = '';
+        const entries = Object.entries(driversMap).sort((a, b) => a[0].localeCompare(b[0], undefined, { numeric: true }));
+        if (!entries.length) {
+            tbody.innerHTML = '<tr><td colspan="3" style="color:var(--text-muted);text-align:center;">База водителей пуста</td></tr>';
+            return;
+        }
+        entries.forEach(([tabel, name]) => {
+            const tr = document.createElement('tr');
+            tr.innerHTML = `<td><strong>№${escapeHtml(tabel)}</strong></td><td>${escapeHtml(name)}</td><td style="text-align:right;"><button class="danger" onclick="deleteDriverFromBase('${escapeHtml(tabel)}')">Удалить</button></td>`;
+            tbody.appendChild(tr);
+        });
+    }
+
+    function registerGarageInBase(e) {
+        e.preventDefault();
+        if (!requireAdminAuth()) return;
+        const el = document.getElementById('baseGarageNumber');
+        enforceDigitsOnly(el);
+        const garage = el.value.trim();
+        const note = document.getElementById('baseGarageNote').value.trim();
+        if (!garage) return;
+        garagesMap[garage] = note;
+        if (!garagesOrder.includes(garage)) garagesOrder.push(garage);
+        saveData();
+        el.value = '';
+        document.getElementById('baseGarageNote').value = '';
+        renderGaragesBaseTable();
+        renderQueueEntryTable();
+    }
+
+    function moveGarageInOrder(garage, dir) {
+        if (!requireAdminAuth()) return;
+        normalizeGaragesOrder();
+        const idx = garagesOrder.indexOf(garage);
+        const target = idx + dir;
+        if (idx < 0 || target < 0 || target >= garagesOrder.length) return;
+        [garagesOrder[idx], garagesOrder[target]] = [garagesOrder[target], garagesOrder[idx]];
+        saveData();
+        renderGaragesBaseTable();
+        renderQueueEntryTable();
+    }
+
+    function deleteGarageFromBase(garage) {
+        if (!requireAdminAuth()) return;
+        if (!confirm(`Удалить самосвал №${garage}?`)) return;
+        delete garagesMap[garage];
+        garagesOrder = garagesOrder.filter(g => g !== garage);
+        saveData();
+        renderGaragesBaseTable();
+        renderQueueEntryTable();
+    }
+
+    function renderGaragesBaseTable() {
+        const tbody = document.getElementById('garagesBaseTableBody');
+        normalizeGaragesOrder();
+        tbody.innerHTML = '';
+        if (!garagesOrder.length) {
+            tbody.innerHTML = '<tr><td colspan="4" style="color:var(--text-muted);text-align:center;">База самосвалов пуста</td></tr>';
+            return;
+        }
+        garagesOrder.forEach((g, idx) => {
+            const tr = document.createElement('tr');
+            tr.innerHTML = `
+                <td><span class="queue-pos-badge">${idx + 1}</span></td>
+                <td><span class="garage-tag">№${escapeHtml(g)}</span></td>
+                <td>${escapeHtml(garagesMap[g] || '—')}</td>
+                <td style="text-align:right;">
+                    <button class="order-btn" onclick="moveGarageInOrder('${escapeHtml(g)}', -1)">↑</button>
+                    <button class="order-btn" onclick="moveGarageInOrder('${escapeHtml(g)}', 1)">↓</button>
+                    <button class="danger" onclick="deleteGarageFromBase('${escapeHtml(g)}')">Удалить</button>
+                </td>
+            `;
+            tbody.appendChild(tr);
+        });
+    }
+
+    function renderQueueEntryTable() {
+        const tbody = document.getElementById('queueEntryTableBody');
+        normalizeGaragesOrder();
+        document.getElementById('queueGaragesCount').textContent = garagesOrder.length;
+        tbody.innerHTML = '';
+        if (!garagesOrder.length) {
+            tbody.innerHTML = '<tr><td colspan="5" style="color:var(--text-muted);text-align:center;">Добавьте самосвалы во вкладке «База самосвалов»</td></tr>';
+            updateQueueStats();
+            return;
+        }
+        garagesOrder.forEach((g, idx) => {
+            if (!queueDrafts[g]) queueDrafts[g] = { tabel: '', trips: '' };
+            const d = queueDrafts[g];
+            const driverName = d.tabel && driversMap[d.tabel] ? driversMap[d.tabel] : '';
+            const tr = document.createElement('tr');
+            tr.innerHTML = `
+                <td><span class="queue-pos-badge">${idx + 1}</span></td>
+                <td><span class="garage-tag">№${escapeHtml(g)}</span></td>
+                <td><input type="text" inputmode="numeric" class="compact-input" value="${escapeHtml(d.tabel)}" oninput="enforceDigitsOnly(this); onQueueDraftChange('${escapeHtml(g)}', 'tabel', this.value, ${idx})"></td>
+                <td><input type="text" readonly tabindex="-1" class="compact-input" id="qDriver_${idx}" value="${escapeHtml(driverName)}"></td>
+                <td><input type="number" min="1" max="100" class="compact-input" value="${escapeHtml(d.trips)}" oninput="onQueueDraftChange('${escapeHtml(g)}', 'trips', this.value, ${idx})"></td>
+            `;
+            tbody.appendChild(tr);
+        });
+        updateQueueStats();
+    }
+
+    function onQueueDraftChange(garage, field, val, idx) {
+        if (!queueDrafts[garage]) queueDrafts[garage] = { tabel: '', trips: '' };
+        queueDrafts[garage][field] = val.trim();
+        const driverInput = document.getElementById(`qDriver_${idx}`);
+        if (driverInput) {
+            const t = queueDrafts[garage].tabel;
+            driverInput.value = t && driversMap[t] ? driversMap[t] : '';
+        }
+        updateQueueStats();
+    }
+
+    function updateQueueStats() {
+        let sum = 0;
+        garagesOrder.forEach(g => {
+            const n = parseInt(queueDrafts[g]?.trips, 10);
+            if (!isNaN(n) && n > 0) sum += n;
+        });
+        document.getElementById('queueTripsSum').textContent = sum;
+    }
+
+    function clearQueueInputsOnly() {
+        garagesOrder.forEach(g => { queueDrafts[g] = { tabel: '', trips: '' }; });
+        renderQueueEntryTable();
+    }
+
+    function saveQueueTrips() {
+        if (!requireAdminAuth()) return;
+        const date = document.getElementById('queueDate').value;
+        const shift = document.getElementById('queueShift').value;
+        const toast = document.getElementById('saveToast');
+        const errBox = document.getElementById('duplicateErrorAlert');
+        toast.classList.add('hidden');
+        errBox.classList.add('hidden');
+
+        if (!date) return alert('Выберите дату');
+        const rows = [];
+        const errs = [];
+
+        garagesOrder.forEach(g => {
+            const d = queueDrafts[g] || { tabel: '', trips: '' };
+            const t = (d.tabel || '').replace(/\D+/g, '');
+            const trips = parseInt(d.trips, 10);
+            if (!t && !d.trips) return;
+            if (!driversMap[t]) return errs.push(`Гар. №${g}: табель №${t || '—'} не найден в базе водителей`);
+            if (isNaN(trips) || trips < 1 || trips > 100) return errs.push(`Гар. №${g}: укажите рейсы (1–100)`);
+            rows.push({ garage: g, tabel: t, trips });
+        });
+
+        if (errs.length) {
+            errBox.textContent = '❌ ' + errs.join('\n');
+            errBox.classList.remove('hidden');
+            return;
+        }
+        if (!rows.length) return alert('Заполните хотя бы одну строку');
+
+        const now = getNowFormatted();
+        rows.forEach(r => {
+            tripsLog.unshift({
+                id: Date.now() + Math.floor(Math.random() * 10000),
+                tabel: r.tabel,
+                garage: r.garage,
+                date,
+                shift,
+                trips: r.trips,
+                createdBy: currentOperator,
+                createdAt: now,
+                isEdited: false,
+                history: [{ action: 'Создано', user: currentOperator, at: now, summary: `Рейсов: ${r.trips}, ${shift}, ${formatDateRu(date)}` }]
+            });
+            queueDrafts[r.garage] = { tabel: '', trips: '' };
+        });
+
+        saveData();
+        renderQueueEntryTable();
+        toast.textContent = `✓ Сохранено записей: ${rows.length}`;
+        toast.classList.remove('hidden');
+    }
+
+    function autoFillDriverName() {
+        const t = document.getElementById('adminTabel').value.trim();
+        const nameEl = document.getElementById('adminFullName');
+        const st = document.getElementById('autoFillStatus');
+        if (!t) { nameEl.value = ''; st.textContent = ''; return; }
+        if (driversMap[t]) {
+            nameEl.value = driversMap[t];
+            st.className = 'hint';
+            st.textContent = '✓ Найден в базе';
+        } else {
+            nameEl.value = '';
+            st.className = 'hint-error';
+            st.textContent = '✕ Нет в базе водителей';
+        }
+    }
+
+    function autoFillGarageInfo() {
+        const g = document.getElementById('adminGarage').value.trim();
+        const st = document.getElementById('garageFillStatus');
+        if (!g) { st.textContent = ''; return; }
+        if (Object.prototype.hasOwnProperty.call(garagesMap, g)) {
+            st.className = 'hint';
+            st.textContent = '✓ Самосвал найден в базе';
+        } else {
+            st.className = 'hint-error';
+            st.textContent = '✕ Нет в базе самосвалов';
+        }
+    }
+
+    function addTripRecord(e) {
+        e.preventDefault();
+        if (!requireAdminAuth()) return;
+        const tabelEl = document.getElementById('adminTabel');
+        const garageEl = document.getElementById('adminGarage');
+        enforceDigitsOnly(tabelEl);
+        enforceDigitsOnly(garageEl);
+
+        const tabel = tabelEl.value.trim();
+        const garage = garageEl.value.trim();
+        const date = document.getElementById('adminDate').value;
+        const shift = document.getElementById('adminShift').value;
+        const trips = parseInt(document.getElementById('adminTrips').value, 10);
+
+        if (!driversMap[tabel]) return alert('Табельный номер не найден в базе водителей');
+        if (!Object.prototype.hasOwnProperty.call(garagesMap, garage)) return alert('Гаражный номер не найден в базе самосвалов');
+
+        const now = getNowFormatted();
+        tripsLog.unshift({
+            id: Date.now(),
+            tabel,
+            garage,
+            date,
+            shift,
+            trips,
+            createdBy: currentOperator,
+            createdAt: now,
+            isEdited: false,
+            history: [{ action: 'Создано', user: currentOperator, at: now, summary: `Рейсов: ${trips}, ${shift}, ${formatDateRu(date)}` }]
+        });
+        saveData();
+
+        tabelEl.value = '';
+        document.getElementById('adminFullName').value = '';
+        garageEl.value = '';
+        document.getElementById('adminTrips').value = '';
+        document.getElementById('autoFillStatus').textContent = '';
+        document.getElementById('garageFillStatus').textContent = '';
+
+        const toast = document.getElementById('saveToast');
+        toast.textContent = `✓ Запись добавлена (${formatDateRu(date)}, ${shift}, рейсов: ${trips})`;
+        toast.classList.remove('hidden');
+    }
+
+    function promptEditTripModal(id) {
+        if (!requireAdminAuth()) return;
+        const item = tripsLog.find(r => r.id === id);
+        if (!item) return;
+        document.getElementById('editTripId').value = item.id;
+        document.getElementById('editTripTabel').value = item.tabel;
+        document.getElementById('editTripGarage').value = item.garage || '';
+        document.getElementById('editTripDate').value = item.date;
+        document.getElementById('editTripShift').value = item.shift;
+        document.getElementById('editTripTrips').value = item.trips;
+        document.getElementById('editTripModal').classList.remove('hidden');
+    }
+
+    function closeEditModal() {
+        document.getElementById('editTripModal').classList.add('hidden');
+    }
+
+    function saveEditedTrip(e) {
+        e.preventDefault();
+        if (!requireAdminAuth()) return;
+        const id = Number(document.getElementById('editTripId').value);
+        const item = tripsLog.find(r => r.id === id);
+        if (!item) return;
+
+        const newTabel = document.getElementById('editTripTabel').value.trim();
+        const newGarage = document.getElementById('editTripGarage').value.trim();
+        const newDate = document.getElementById('editTripDate').value;
+        const newShift = document.getElementById('editTripShift').value;
+        const newTrips = parseInt(document.getElementById('editTripTrips').value, 10);
+
+        if (!driversMap[newTabel]) return alert('Табельный номер не найден в базе водителей');
+        if (!Object.prototype.hasOwnProperty.call(garagesMap, newGarage)) return alert('Гаражный номер не найден в базе самосвалов');
+
+        const now = getNowFormatted();
+        item.tabel = newTabel;
+        item.garage = newGarage;
+        item.date = newDate;
+        item.shift = newShift;
+        item.trips = newTrips;
+        item.isEdited = true;
+        item.updatedBy = currentOperator;
+        item.updatedAt = now;
+        item.history = item.history || [];
+        item.history.unshift({ action: 'Изменено', user: currentOperator, at: now, summary: `Рейсов: ${newTrips}, ${newShift}, ${formatDateRu(newDate)}, гар. №${newGarage}, таб. №${newTabel}` });
+
+        saveData();
+        closeEditModal();
+        renderAdminTable();
+    }
+
+    function openHistoryModal(id) {
+        if (!requireAdminAuth()) return;
+        const item = tripsLog.find(r => r.id === id);
+        if (!item) return;
+        const hist = item.history && item.history.length ? item.history : [{ action: 'Запись', user: item.createdBy || 'Диспетчер', at: item.createdAt || '', summary: `Рейсов: ${item.trips}` }];
+        document.getElementById('historyModalContent').innerHTML = hist.map(h => `
+            <div class="audit-item">
+                <div><strong>${escapeHtml(h.action)}</strong> — ${escapeHtml(h.at)}</div>
+                <div>Кем: <strong>${escapeHtml(h.user)}</strong></div>
+                <div style="color:var(--text-muted);">${escapeHtml(h.summary)}</div>
+            </div>
+        `).join('');
+        document.getElementById('historyModal').classList.remove('hidden');
+    }
+
+    function closeHistoryModal() {
+        document.getElementById('historyModal').classList.add('hidden');
+    }
+
+    function deleteTrip(id) {
+        if (!requireAdminAuth()) return;
+        if (!confirm('Удалить запись?')) return;
+        tripsLog = tripsLog.filter(r => r.id !== id);
+        saveData();
+        renderAdminTable();
+    }
+
+    function renderAdminTable() {
+        const tbody = document.getElementById('adminTripsTableBody');
+        const fTabel = document.getElementById('adminFilterTabel').value.toLowerCase().trim();
+        const fGarage = document.getElementById('adminFilterGarage').value.trim();
+        const fDate = document.getElementById('adminFilterDate').value;
+        const fShift = document.getElementById('adminFilterShift').value;
+
+        const list = tripsLog.filter(item => {
+            const name = (driversMap[item.tabel] || '').toLowerCase();
+            const okT = !fTabel || item.tabel.toLowerCase().includes(fTabel) || name.includes(fTabel);
+            const okG = !fGarage || String(item.garage || '') === fGarage || normalizeCode(item.garage) === normalizeCode(fGarage);
+            const okD = !fDate || item.date === fDate;
+            const okS = fShift === 'all' || item.shift === fShift;
+            return okT && okG && okD && okS;
+        });
+
+        tbody.innerHTML = '';
+        let sum = 0;
+        if (!list.length) {
+            tbody.innerHTML = '<tr><td colspan="4" style="color:var(--text-muted);text-align:center;">Записей нет</td></tr>';
+        } else {
+            list.forEach(item => {
+                sum += Number(item.trips) || 0;
+                const tr = document.createElement('tr');
+                tr.innerHTML = `
+                    <td>${formatDateRu(item.date)}<br><span class="${item.shift === 'День' ? 'shift-day' : 'shift-night'}">${escapeHtml(item.shift)}</span></td>
+                    <td><span class="garage-tag">№${escapeHtml(item.garage || '—')}</span><div>№${escapeHtml(item.tabel)} — ${escapeHtml(driversMap[item.tabel] || '—')}</div></td>
+                    <td><strong>${item.trips}</strong>${item.isEdited ? '<div><span class="edited-badge">Изменено</span></div>' : ''}</td>
+                    <td style="text-align:right;">
+                        <button class="edit-btn" onclick="promptEditTripModal(${item.id})">Изменить</button>
+                        <button class="history-btn" onclick="openHistoryModal(${item.id})">История</button>
+                        <button class="danger" onclick="deleteTrip(${item.id})">Удалить</button>
+                    </td>
+                `;
+                tbody.appendChild(tr);
+            });
+        }
+        document.getElementById('adminFilteredCount').textContent = list.length;
+        document.getElementById('adminFilteredTripsSum').textContent = sum;
+    }
+
+    function hideDriverSearchAlert() {
+        document.getElementById('driverSearchAlert').classList.add('hidden');
+    }
+
+    function searchDriverTrips() {
+        hideDriverSearchAlert();
+        const tEl = document.getElementById('searchTabelInput');
+        const gEl = document.getElementById('searchGarageInput');
+        enforceDigitsOnly(tEl);
+        enforceDigitsOnly(gEl);
+
+        const tabel = tEl.value.trim();
+        const garage = gEl.value.trim();
+        if (!tabel && !garage) {
+            const alertBox = document.getElementById('driverSearchAlert');
+            alertBox.textContent = 'Введите табельный номер или гаражный номер самосвала.';
+            alertBox.classList.remove('hidden');
+            return;
+        }
+
+        currentSearch = { tabel, garage };
+        const driverName = driversMap[tabel] || '';
+        const parts = [];
+        if (tabel) parts.push(driverName ? `${driverName} (Таб. №${tabel})` : `Таб. №${tabel}`);
+        if (garage) parts.push(`Гар. №${garage}`);
+
+        document.getElementById('foundDriverSummary').textContent = parts.join(' • ');
+        document.getElementById('foundSearchParams').textContent = [tabel ? `Табель: ${tabel}` : '', garage ? `Гараж: ${garage}` : ''].filter(Boolean).join(' • ');
+        document.getElementById('driverResultsSection').classList.remove('hidden');
+        renderDriverTable();
+    }
+
+    function resetFilters() {
+        document.getElementById('filterDate').value = '';
+        document.getElementById('filterShift').value = 'all';
+        renderDriverTable();
+    }
+
+    function renderDriverTable() {
+        const { tabel, garage } = currentSearch;
+        if (!tabel && !garage) return;
+        const normT = normalizeCode(tabel);
+        const normG = normalizeCode(garage);
+        const fDate = document.getElementById('filterDate').value;
+        const fShift = document.getElementById('filterShift').value;
+
+        const rows = tripsLog.filter(item => {
+            const okT = !tabel || item.tabel === tabel || (normT && normalizeCode(item.tabel) === normT);
+            const okG = !garage || (item.garage || '') === garage || (normG && normalizeCode(item.garage) === normG);
+            const okD = !fDate || item.date === fDate;
+            const okS = fShift === 'all' || item.shift === fShift;
+            return okT && okG && okD && okS;
+        });
+
+        const tbody = document.getElementById('driverTripsTableBody');
+        tbody.innerHTML = '';
+        let totalTrips = 0;
+
+        if (!rows.length) {
+            tbody.innerHTML = '<tr><td colspan="5" style="color:var(--text-muted);text-align:center;">Рейсов не найдено</td></tr>';
+        } else {
+            rows.forEach(r => {
+                totalTrips += Number(r.trips) || 0;
+                const tr = document.createElement('tr');
+                tr.innerHTML = `
+                    <td>${formatDateRu(r.date)}${r.isEdited ? '<div><span class="edited-badge">Изменено</span></div>' : ''}</td>
+                    <td class="${r.shift === 'День' ? 'shift-day' : 'shift-night'}">${r.shift === 'День' ? '☀️ День' : '🌙 Ночь'}</td>
+                    <td><span class="garage-tag">№${escapeHtml(r.garage || '—')}</span></td>
+                    <td>${escapeHtml(driversMap[r.tabel] || 'Водитель')} <span style="color:var(--text-muted);">(№${escapeHtml(r.tabel)})</span></td>
+                    <td><strong>${r.trips}</strong></td>
+                `;
+                tbody.appendChild(tr);
+            });
+        }
+        document.getElementById('totalShiftsCount').textContent = rows.length;
+        document.getElementById('totalTripsSum').textContent = totalTrips;
+    }
+
+    normalizeGaragesOrder();
+    setInitialDates();
+    goToHomePage();
+    pullFromCloud();
+
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('admin') || window.location.hash === '#admin') {
+        openAuthModal();
+    }
+</script>
+
+<script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-app.js";
+    import { getAnalytics } from "https://www.gstatic.com/firebasejs/11.6.0/firebase-analytics.js";
+
+    const firebaseConfig = {
+        apiKey: "AIzaSyDeRip-U4mR9A8u1SS9TJWngKaJUp0nk28",
+        authDomain: "turbayreys.firebaseapp.com",
+        databaseURL: "https://turbayreys-default-rtdb.asia-southeast1.firebasedatabase.app",
+        projectId: "turbayreys",
+        storageBucket: "turbayreys.firebasestorage.app",
+        messagingSenderId: "539970354149",
+        appId: "1:539970354149:web:bf08aff59b62c586048d0c",
+        measurementId: "G-RRFVVN3KVY"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    try {
+        getAnalytics(app);
+    } catch (e) {
+        // Аналитика может не запуститься на локальном адресе — это нормально
+    }
+</script>
+</body>
+</html>
